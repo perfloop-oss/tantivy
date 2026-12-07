@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use cranelift::codegen::ir::Value as CraneliftValue;
 use cranelift::frontend::FunctionBuilder;
 use cranelift::prelude::{InstBuilder, types};
 
@@ -24,6 +25,12 @@ pub(crate) struct IfFnCall {
 }
 
 fn common_types(left: InferredTypeSet, right: InferredTypeSet) -> InferredTypeSet {
+    if left.is_none() {
+        return right;
+    }
+    if right.is_none() {
+        return left;
+    }
     let direct = left.intersect(right);
     if direct.is_none()
         && !left.intersect(InferredTypeSet::NUMERICAL).is_none()
@@ -82,11 +89,18 @@ impl FnCall for IfFnCall {
     ) -> Result<TypedExpr, CompileError> {
         Self::ARG_COUNT.validate(args)?;
         let condition = context.apply_types(&args[0], InferredTypeSet::BOOLEAN)?;
+        if condition.return_type == VarType::None {
+            return Ok(TypedExpr::none());
+        }
         let left =
             crate::ast::infer_type_with_variable_types(&args[1], target, context.variable_types())?;
         let right =
             crate::ast::infer_type_with_variable_types(&args[2], target, context.variable_types())?;
-        let return_type = select_type(common_types(left, right).intersect(target));
+        let branch_types = common_types(left, right).intersect(target);
+        if branch_types.is_none() {
+            return Ok(TypedExpr::none());
+        }
+        let return_type = select_type(branch_types);
         let branch_target = InferredTypeSet::singleton(return_type);
         let when_true = context.apply_types(&args[1], branch_target)?;
         let when_false = context.apply_types(&args[2], branch_target)?;
@@ -107,22 +121,24 @@ impl FnCall for IfFnCall {
     }
     fn emit_cranelift_ir(
         &self,
-        _return_type: VarType,
+        return_type: VarType,
         context: &mut LoweringContext<'_>,
         builder: &mut FunctionBuilder<'_>,
     ) -> Result<LoweredValue, CompileError> {
         let condition = context.compile_expr(&self.args[0], builder)?;
         let when_true = context.compile_expr(&self.args[1], builder)?;
         let when_false = context.compile_expr(&self.args[2], builder)?;
+        let true_value = branch_value(&self.args[1], when_true, return_type, builder);
+        let false_value = branch_value(&self.args[2], when_false, return_type, builder);
         let value = builder
             .ins()
-            .select(condition.value, when_true.value, when_false.value);
+            .select(condition.value, true_value, false_value);
         let branch_present =
             builder
                 .ins()
                 .select(condition.value, when_true.is_present, when_false.is_present);
         let is_present = builder.ins().band(condition.is_present, branch_present);
-        let string_len = if self.args[1].return_type == VarType::Str {
+        let string_len = if return_type == VarType::Str {
             builder
                 .ins()
                 .select(condition.value, when_true.string_len, when_false.string_len)
@@ -134,6 +150,26 @@ impl FnCall for IfFnCall {
             is_present,
             string_len,
         })
+    }
+}
+
+/// Returns a Cranelift value with the machine type of `return_type` for an `IF` branch.
+///
+/// An absent (`VarType::None`) branch lowers to `I64(0)`, which must be replaced with a typed
+/// dummy zero when `return_type` is `F64` or `Bool` so `select` receives matching operand types.
+fn branch_value(
+    branch: &TypedExpr,
+    lowered: LoweredValue,
+    return_type: VarType,
+    builder: &mut FunctionBuilder<'_>,
+) -> CraneliftValue {
+    if branch.return_type != VarType::None {
+        return lowered.value;
+    }
+    match return_type {
+        VarType::Bool => builder.ins().iconst(types::I8, 0),
+        VarType::F64 => builder.ins().f64const(0.0),
+        VarType::I64 | VarType::U64 | VarType::Str | VarType::None => lowered.value,
     }
 }
 impl From<IfFnCall> for FnCallEnum {

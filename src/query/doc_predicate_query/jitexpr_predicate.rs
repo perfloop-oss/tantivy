@@ -654,4 +654,27 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn test_predicate_with_str_coerced_to_f64() {
+        let mut schema_builder = Schema::builder();
+        let msg = schema_builder.add_text_field("msg", STRING | FAST);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer = index.writer_for_tests().unwrap();
+        writer.add_document(doc!(msg => "latency=12")).unwrap();
+        writer.add_document(doc!(msg => "latency=30")).unwrap();
+        writer.add_document(doc!(msg => "latency=abc")).unwrap();
+        writer.add_document(doc!()).unwrap();
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(
+            searcher
+                .search(
+                    &query(r#"(GT (ADD (REGEXP_EXTRACT msg "latency=(\\w+)" 1u64) 0f64) 20f64)"#),
+                    &Count
+                )
+                .unwrap(),
+            1
+        );
+    }
 }
